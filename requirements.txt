@@ -4,3 +4,4 @@ Pillow>=10
 cryptography>=42
 pywin32>=306; platform_system == 'Windows'
 tkinterdnd2>=0.4
+sv-ttk>=2.6

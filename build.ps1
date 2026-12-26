@@ -8,8 +8,8 @@ foreach ($name in 'ffmpeg', 'ffprobe') {
     if (-not (Test-Path $real)) { $real = (Get-Command $name).Source }
     $bin += '--add-binary', "$real;bin"
 }
-& $py -m PyInstaller --noconfirm --clean --windowed --name iPhoneMusic @bin `
-    --collect-all tkinterdnd2 --collect-all pymobiledevice3 `
+& $py -m PyInstaller --noconfirm --clean --windowed --name iPhoneMusic --icon icon.ico --add-data "icon.ico;." @bin `
+    --collect-all sv_ttk --collect-all tkinterdnd2 --collect-all pymobiledevice3 `
     --copy-metadata pymobiledevice3 iphone_music.py
 if ($LASTEXITCODE) { throw 'Build failed' }
 $result = Join-Path $env:TEMP 'iphonemusic-selftest.txt'
