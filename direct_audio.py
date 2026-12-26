@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 import json
 from fractions import Fraction
+import re
 import subprocess
 
 from mutagen import File as audio_file
@@ -32,6 +33,37 @@ class SourceAudio:
     cover_format: str | None
     cover_checksum: int
     tags: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def tidy_tags(easy, fallback_title):
+    """Make real-world tags acceptable to the phone without editing the file."""
+    tags = {}
+    for key, raw in easy.items():
+        key, seen = str(key), []
+        for value in raw:
+            keep = '\r\n\t' if key == 'comment' else ''
+            text = ''.join(c for c in str(value) if ord(c) >= 32 or c in keep)[:4096]
+            if text.strip() and text not in seen:
+                seen.append(text)
+        if not seen:
+            continue
+        text = ', '.join(seen)[:4096]
+        if key in ('tracknumber', 'discnumber'):
+            match = re.fullmatch(r'(\d+)(?:\s*/\s*\d+)?', seen[0].strip())
+            if not match or not int(match[1]):
+                continue
+            text = seen[0]
+        if key == 'date':
+            if not re.match(r'^\d{4}(?:$|[- T])', seen[0]):
+                continue
+            text = seen[0]
+        if key == 'compilation':
+            text = '1' if seen[0] == '1' else '0'
+        tags[key] = (text,)
+    tags.setdefault('title', (fallback_title,))
+    if 'albumartist' not in tags:
+        tags.pop('compilation', None)
+    return tags
 
 
 def inspect(path):
@@ -70,36 +102,29 @@ def inspect(path):
             format_name = 'mpeg' + str(version) + '-layer3'
         else:
             raise AudioError('Unsupported audio codec; this file must be reviewed.')
-        values = []
-        for field in ('title', 'artist', 'album'):
-            values.append(str((easy.get(field) or [''])[0]))
-        preserved = tuple(sorted((str(key), tuple(str(value) for value in values))
-                                 for key, values in easy.items()))
+        cleaned = tidy_tags(easy, path.stem)
+        values = [cleaned.get(field, ('',))[0] for field in ('title', 'artist', 'album')]
+        preserved = tuple(sorted(cleaned.items()))
         tags = raw.tags
         if path.suffix.lower() == '.m4a':
             pictures = list(tags.get('covr', [])) if tags else []
             overhead = 17
         else:
             pictures = list(tags.getall('APIC')) if tags and hasattr(tags, 'getall') else []
-            if len(pictures) > 1:
-                front = [p for p in pictures if int(p.type) == 3]
-                if len(front) != 1:
-                    raise AudioError('Multiple embedded covers need review before import.')
-                pictures = front
+            pictures.sort(key=lambda p: int(p.type) != 3)  # front cover first
             pictures = [p.data for p in pictures]
             overhead = 1
-        if len(pictures) > 1:
-            raise AudioError('Multiple embedded covers need review before import.')
         cover = bytes(pictures[0]) if pictures else None
         cover_format = None
-        if cover:
-            if len(cover) > 32 * 1024 * 1024:
-                raise AudioError('Embedded cover is too large.')
-            with Image.open(BytesIO(cover)) as picture:
-                cover_format = picture.format
-                picture.verify()
-            if cover_format not in ('JPEG', 'PNG'):
-                raise AudioError('Embedded cover is not JPEG or PNG.')
+        if cover and len(cover) <= 32 * 1024 * 1024:
+            try:
+                with Image.open(BytesIO(cover)) as picture:
+                    cover_format = picture.format
+                    picture.verify()
+            except (OSError, ValueError, SyntaxError):
+                cover_format = None
+        if cover_format is None:
+            cover = None  # unreadable art stays in the file; the song still imports
         return SourceAudio(path, format_name, rate, channels, round(bitrate / 1000), duration, sample_count,
                            *values, cover, cover_format, len(cover) + overhead if cover else 0, preserved)
     except AudioError:
@@ -114,8 +139,6 @@ def phone_cover(source):
         return None
     if source.cover_format == 'JPEG':
         return source.cover
-    if source.cover_format != 'PNG':
-        raise AudioError('Unsupported embedded cover format.')
     try:
         with Image.open(BytesIO(source.cover)) as image:
             rgba = image.convert('RGBA')

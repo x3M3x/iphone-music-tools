@@ -29,16 +29,16 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(PhoneReadError, 'destination'):
             DirectAdapter('', object(), object())
 
-    async def test_unrecognized_existing_music_is_not_overwritten_or_duplicated(self):
+    async def test_music_from_other_sources_becomes_the_protected_baseline(self):
         adapter = DirectAdapter('new-phone', object(), object())
         async def fake_work(): return object()
         catalog = Catalog(1,2,7,(Playlist(5,'Arabic',(),100),),1,((3,10),))
         with patch('direct_adapter.identity_from_afc', AsyncMock(return_value=(1,2))), \
                 patch.object(adapter, 'work_afc', new=AsyncMock(side_effect=fake_work)), \
                 patch.object(adapter, '_snapshot', AsyncMock(return_value=(catalog,None))):
-            with self.assertRaisesRegex(PhoneReadError, 'not verified'):
-                await adapter.validate_device('new-phone', ['5'], [])
-            await adapter.validate_device('new-phone', ['5'], ['3'])
+            await adapter.validate_device('new-phone', ['5'], ['gone'])
+        self.assertTrue(adapter.has_track('3'))
+        self.assertFalse(adapter.has_track('gone'))
 
     async def test_selected_phone_must_match_adapter(self):
         adapter = DirectAdapter('new-phone', object(), object())
@@ -97,41 +97,6 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                 await adapter.verify_existing('new-phone',[entry],lambda *a,**k:None,threading.Event())
             self.assertTrue(verify.await_args.kwargs['fast_existing'])
 
-    async def test_upload_batch_starts_on_a_fresh_work_connection(self):
-        from music_importer import Song
-        from direct_audio import SourceAudio
-        class FakeAfcService:
-            def __init__(self, client): pass
-            async def connect(self): return None
-            async def close(self): pass
-        service=SimpleNamespace(close=AsyncMock())
-        client=SimpleNamespace(start_lockdown_service=AsyncMock(return_value=service))
-        adapter=DirectAdapter('new-phone',client,object())
-        adapter.expected_identity=(1,2);adapter.before_batch_rows={}
-        with tempfile.TemporaryDirectory() as tmp:
-            path=Path(tmp)/'a.mp3';path.write_bytes(b'audio');st=path.stat()
-            song=Song(path,'a','','',st.st_size,st.st_mtime_ns,None,9)
-            source=SourceAudio(path,'mpeg1-layer3',44100,2,128,1.0,44100,'a','','',None,None,0,())
-            plan={'track_id':'1','sha':'sha','path':'remote','artwork_id':None,
-                  'anchor':3,'database_id':1,'library_id':2}
-            adapter.current_batch=[plan]
-            entry={'song':song,'sha':'sha','plan':plan}
-            after=SimpleNamespace(anchor=4,song_dates=((1,10),))
-            async def fake_refresh(): return object()
-            with patch('direct_adapter.file_date_ns',return_value=9), \
-                 patch.object(adapter,'_inspect',return_value=source), \
-                 patch('direct_adapter.AfcService',FakeAfcService), \
-                 patch.object(adapter,'refresh_work_afc',new=AsyncMock(side_effect=fake_refresh)) as refresh, \
-                 patch('direct_adapter.identity_from_afc',new=AsyncMock(return_value=(1,2))), \
-                 patch('direct_adapter.send_batch',new=AsyncMock(return_value=['1'])), \
-                 patch('direct_adapter.stable_capture',new=AsyncMock(return_value=(b'db',None))), \
-                 patch('direct_adapter.parse_catalog',return_value=after), \
-                 patch('direct_adapter.parse_inventory'), \
-                 patch('direct_adapter.preserved_rows',return_value={}), \
-                 patch('direct_adapter.verify_inserts',new=AsyncMock(return_value={})):
-                await adapter.upload_batch('new-phone',[entry])
-            refresh.assert_awaited_once()
-
     async def test_fast_existing_mode_still_fully_verifies_new_upload(self):
         from music_importer import Song
         from direct_audio import SourceAudio
@@ -159,6 +124,45 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
                  patch('direct_adapter.verify_inserts',new=AsyncMock(return_value={})) as verify:
                 await adapter.upload_batch('new-phone',[entry])
             self.assertFalse(verify.await_args.kwargs.get('fast_existing',False))
+
+    async def test_upload_batch_starts_on_a_fresh_work_connection(self):
+        from music_importer import Song
+        from direct_audio import SourceAudio
+        first=SimpleNamespace(closed=False,close=AsyncMock())
+        second=SimpleNamespace(closed=False,close=AsyncMock())
+        made=[0]
+        class FakeAfcService:
+            def __init__(self, client): made[0]+=1
+            async def connect(self): return None
+            async def close(self): pass
+        service=SimpleNamespace(close=AsyncMock())
+        client=SimpleNamespace(start_lockdown_service=AsyncMock(return_value=service))
+        adapter=DirectAdapter('new-phone',client,object())
+        adapter.expected_identity=(1,2);adapter.before_batch_rows={}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'a.mp3';path.write_bytes(b'audio');st=path.stat()
+            song=Song(path,'a','','',st.st_size,st.st_mtime_ns,None,9)
+            source=SourceAudio(path,'mpeg1-layer3',44100,2,128,1.0,44100,'a','','',None,None,0,())
+            plan={'track_id':'1','sha':'sha','path':'remote','artwork_id':None,
+                  'anchor':3,'database_id':1,'library_id':2}
+            adapter.current_batch=[plan]
+            entry={'song':song,'sha':'sha','plan':plan}
+            after=SimpleNamespace(anchor=4,song_dates=((1,10),))
+            async def fake_refresh():
+                return object()
+            with patch('direct_adapter.file_date_ns',return_value=9), \
+                 patch.object(adapter,'_inspect',return_value=source), \
+                 patch('direct_adapter.AfcService',FakeAfcService), \
+                 patch.object(adapter,'refresh_work_afc',new=AsyncMock(side_effect=fake_refresh)) as refresh, \
+                 patch('direct_adapter.identity_from_afc',new=AsyncMock(return_value=(1,2))), \
+                 patch('direct_adapter.send_batch',new=AsyncMock(return_value=['1'])), \
+                 patch('direct_adapter.stable_capture',new=AsyncMock(return_value=(b'db',None))), \
+                 patch('direct_adapter.parse_catalog',return_value=after), \
+                 patch('direct_adapter.parse_inventory'), \
+                 patch('direct_adapter.preserved_rows',return_value={}), \
+                 patch('direct_adapter.verify_inserts',new=AsyncMock(return_value={})):
+                await adapter.upload_batch('new-phone',[entry])
+            refresh.assert_awaited_once()
 
 
 if __name__ == '__main__':

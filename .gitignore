@@ -18,3 +18,6 @@ MusicExport*/
 !tests-fixtures/*.mp3
 !tests-fixtures/*.m4a
 .iphone_music_export.json
+build/
+dist/
+*.spec

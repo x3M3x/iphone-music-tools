@@ -154,18 +154,35 @@ class Journal:
                         ('verified', device, str(playlist_id)))
         self.db.commit()
 
+    def reconcile(self, device, has_track):
+        """Settle an interrupted run against what the phone actually holds."""
+        recovered = set()
+        rows = self.db.execute('SELECT sha,plan FROM uploads WHERE device=? AND status != ?',
+                               (device, 'verified')).fetchall()
+        for sha, plan in rows:
+            track_id = json.loads(plan).get('track_id')
+            if track_id and has_track(track_id):
+                self.finish_song(device, sha, track_id)
+                recovered.add(sha)
+            else:
+                self.clear_song(device, sha)
+        # Playlist edits are recomputed from the live phone, so retrying is safe.
+        self.db.execute('DELETE FROM playlists WHERE device=? AND status != ?', (device, 'verified'))
+        self.db.commit()
+        return recovered
+
     def clear_song(self, device, sha):
         self.db.execute('DELETE FROM uploads WHERE device=? AND sha=?', (device, sha))
         self.db.commit()
 
 
 async def run(adapter, device, songs, playlists, journal_path, progress, stop, batch_size=1,
-              automatic_playlists=(), hash_workers=CHECK_WORKERS):
+              automatic_playlists=(), hash_workers=CHECK_WORKERS, verify_known=True):
     """Upload in saved-date order, then link playlist members in newest order.
 
     Playlists are (destination ID, source songs). The adapter must reject
     writes to another device and verify content and membership readback.
-    An interrupted write remains pending and requires explicit reconciliation.
+    An interrupted write is reconciled against the phone on the next run.
     New songs are sent in groups of batch_size; a stop takes effect between
     groups, never inside one.
     """
@@ -186,19 +203,20 @@ async def run(adapter, device, songs, playlists, journal_path, progress, stop, b
     lock.__enter__()
     try:
         return await _run_locked(adapter, device, ordered, playlists, journal_path, progress, stop,
-                                 destination_ids, batch_size, automatic_playlists, hash_workers)
+                                 destination_ids, batch_size, automatic_playlists, hash_workers, verify_known)
     finally:
         lock.__exit__(None, None, None)
 
 
 async def _run_locked(adapter, device, ordered, playlists, journal_path, progress, stop,
-                      destination_ids, batch_size, automatic_playlists, hash_workers):
+                      destination_ids, batch_size, automatic_playlists, hash_workers, verify_known):
     journal = Journal(Path(journal_path))
     identities = {}
     try:
+        await adapter.validate_device(device, destination_ids, journal.verified_tracks(device))
+        recovered = journal.reconcile(device, adapter.has_track)
         if journal.has_uncertain_operations(device):
-            raise ImportErrorSafe('The previous upload or playlist update has an uncertain result; inspect the phone before retrying.')
-        existing_playlists = await adapter.validate_device(device, destination_ids, journal.verified_tracks(device))
+            raise ImportErrorSafe('An earlier date or album repair has an uncertain result; inspect the phone before retrying.')
         creates={}
         if automatic_playlists:
             targets=await adapter.resolve_playlist_targets(device,[name for name,_,_ in automatic_playlists])
@@ -216,9 +234,8 @@ async def _run_locked(adapter, device, ordered, playlists, journal_path, progres
                 if is_new:
                     creates[destination]=name
             playlists=list(playlists)+resolved
-            existing_playlists.update(await adapter.validate_device(
-                device,[dest for dest,_ in resolved if dest not in creates],journal.verified_tracks(device)))
-            existing_playlists.update({dest:() for dest in creates})
+            await adapter.validate_device(
+                device,[dest for dest,_ in resolved if dest not in creates],journal.verified_tracks(device))
         for destination in destination_ids:
             prior = journal.playlist(device, destination)
             if prior and prior[0] != 'verified':
@@ -239,9 +256,13 @@ async def _run_locked(adapter, device, ordered, playlists, journal_path, progres
             record = journal.song(device, sha)
             if record and record[0] != 'verified':
                 raise ImportErrorSafe('The previous upload has an uncertain result; inspect the phone before retrying.')
+            if record and not adapter.has_track(record[1]):
+                journal.clear_song(device, sha)  # deleted on the phone since; send it again
+                record = None
             if record:
                 track_id = record[1]
-                existing_checks.append((song,track_id,sha,json.loads(record[2])))
+                if verify_known or sha in recovered:
+                    existing_checks.append((song,track_id,sha,json.loads(record[2])))
                 identities[song.path] = str(track_id)
             else:
                 if sha in seen_shas:
@@ -262,19 +283,6 @@ async def _run_locked(adapter, device, ordered, playlists, journal_path, progres
                 raise
         if stop.is_set():
             return {'stopped': True, 'uploaded_or_verified': len(identities)}
-        # Resolve existing playlist members before uploading anything; use the
-        # same checked hashes instead of rereading each source a second time.
-        for destination, members in playlists:
-            current = list(existing_playlists[str(destination)])
-            if not current:
-                continue
-            known=[]
-            for song in newest_first(members):
-                record=journal.song(device,hashes[song.path])
-                if record and record[0]=='verified' and record[1] not in known:
-                    known.append(record[1])
-            if not set(current).issubset(known) or [v for v in known if v in set(current)] != current:
-                raise ImportErrorSafe('An existing playlist contains unrelated songs or has a different order; review it before importing.')
         start = 0
         while start < len(pending):
             if stop.is_set():
@@ -342,17 +350,15 @@ async def _run_locked(adapter, device, ordered, playlists, journal_path, progres
             # Identical files resolve to one phone track; keep its first
             # occurrence in the desired order instead of adding duplicates.
             desired = list(dict.fromkeys(identities[song.path] for song in newest_first(members)))
-            plan = json.dumps(desired, separators=(',', ':'))
             prior = journal.playlist(device, destination)
             if prior and prior[0] != 'verified':
                 raise ImportErrorSafe('The previous playlist update has an uncertain result; inspect it before retrying.')
-            if prior and prior[1] == plan:
-                if not await adapter.verify_playlist(device, destination, desired):
-                    raise ImportErrorSafe('A previously linked playlist no longer matches its verified order.')
-            else:
-                if destination not in creates:
-                    await adapter.validate_playlist_update(device, destination, desired)
-                saved_plan = json.dumps({'name':creates[destination], 'track_ids':desired},ensure_ascii=False) if destination in creates else plan
+            current = None
+            if destination not in creates:
+                current, desired = await adapter.playlist_order(device, destination, desired)
+            if current != desired:
+                saved_plan = (json.dumps({'name':creates[destination], 'track_ids':desired},ensure_ascii=False)
+                              if destination in creates else json.dumps(desired, separators=(',', ':')))
                 journal.begin_playlist(device, destination, saved_plan)
                 progress('playlist', index, len(playlists), str(destination))
                 if destination in creates:

@@ -3,6 +3,7 @@ import secrets
 import re
 import sqlite3
 import tempfile
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,17 +32,16 @@ class Inventory:
     artist_sorts: tuple[tuple[int, str], ...] = ()
 
 
+def group_key(text):
+    """The phone merges names that differ only in case, marks, width or spacing."""
+    text = unicodedata.normalize('NFKD', text or '')
+    return ' '.join(''.join(c for c in text if not unicodedata.combining(c) and c != '\u0640').casefold().split())
+
+
 def active_albums(rows):
-    """Ignore orphan duplicates and never reuse a duplicated blank album."""
+    """Albums that have songs; a duplicated identity is never reused."""
     rows = tuple(rows)
     counts = Counter(int(row[0]) for row in rows if row[0])
-    for pid,count in counts.items():
-        if count < 2:
-            continue
-        group=[row for row in rows if row[0] and int(row[0])==pid]
-        if sum(bool(row[5]) for row in group)>1 or (any(row[5] for row in group) and
-                any((row[1] or '').strip() or (row[3] or '').strip() for row in group)):
-            raise PhoneReadError('The phone has duplicate album identities. Import is paused until they are reconciled.')
     return tuple(Album(int(pid or 0), name or '', int(artist_pid or 0), artist_name or '', bool(comp))
                  for pid,name,artist_pid,artist_name,comp,used in rows if used and counts[int(pid or 0)] < 2)
 
@@ -117,15 +117,14 @@ def spelling_overrides(inventory, source):
     """Use an existing group's spelling for case/space variants only."""
     tags = dict(source.tags)
     overrides = {}
-    def canonical(text, rows, label):
+    def canonical(text, rows):
         if not text.strip():
             return None
         matches = [(name, sort) for name,sort in rows if name.strip().casefold() == text.strip().casefold()]
-        if len(matches) > 1:
-            raise PhoneReadError('The phone has an ambiguous '+label+' group; review before import.')
-        return matches[0] if matches else None
+        # Several spellings on the phone: keep ours if it is one of them.
+        return min(matches, key=lambda m: (m[0] != text, m[0])) if matches else None
 
-    track_match = canonical(source.artist, inventory.item_artists, 'artist')
+    track_match = canonical(source.artist, inventory.item_artists)
     if track_match and track_match[0] != source.artist:
         overrides['artist'] = track_match[0]
         overrides['artistsort'] = track_match[1] or track_match[0]
@@ -134,16 +133,14 @@ def spelling_overrides(inventory, source):
         raise PhoneReadError('This song has multiple album artists and needs review.')
     group_name = explicit[0] if explicit else source.artist
     sorts = dict(inventory.artist_sorts)
-    group_match = canonical(group_name, [(name, sorts.get(pid, '')) for pid,name in inventory.artists], 'album artist')
+    group_match = canonical(group_name, [(name, sorts.get(pid, '')) for pid,name in inventory.artists])
     if group_match and group_match[0] != group_name:
         if explicit:
             overrides['albumartist'] = group_match[0]
             overrides['albumartistsort'] = group_match[1] or group_match[0]
         else:
-            if 'artist' in overrides and overrides['artist'] != group_match[0]:
-                raise PhoneReadError('Artist and album artist group spellings disagree; review before import.')
-            overrides['artist'] = group_match[0]
-            overrides['artistsort'] = group_match[1] or group_match[0]
+            overrides.setdefault('artist', group_match[0])
+            overrides.setdefault('artistsort', group_match[1] or group_match[0])
     return overrides
 
 
@@ -213,36 +210,25 @@ def track_ids(inventory, source):
     def same_group(left, right):
         return left.strip().casefold() == right.strip().casefold()
 
-    def safe_spelling(left, right):
-        return left == right or not left.strip() and not right.strip()
-
-    matches = [(value, name) for value,name in inventory.artists if same_group(name, group_artist)]
+    compilations = bool(compilation and compilation[0] == '1')
     # The phone never joins a group whose name is blank: naming an existing
     # blank-named pid makes it create a second row with that pid (observed on
     # the phone with two blank-album songs of one artist). Always go fresh.
-    if not group_artist.strip():
-        matches = []
-    if len(matches) > 1 or any(not safe_spelling(name, group_artist) or not value for value,name in matches):
-        raise PhoneReadError('The phone has an ambiguous or different artist spelling; review before import.')
+    matches = sorted(((name != group_artist, value) for value,name in inventory.artists
+                      if value and group_artist.strip() and same_group(name, group_artist)))
     occupied = set(inventory.ids)
     track = fresh_id(occupied)
     occupied.add(track)
     if matches:
-        artist = matches[0][0] & (2**64 - 1)
+        artist = matches[0][1] & (2**64 - 1)
     else:
         artist = fresh_id(occupied)
     occupied.add(artist)
-    albums = [a for a in inventory.albums if same_group(a.name, source.album)
-              and same_group(a.artist_name, group_artist)]
-    if not source.album.strip():
-        albums = []
-    if len(albums) > 1 or any(not safe_spelling(a.name, source.album)
-                              or not safe_spelling(a.artist_name, group_artist) or not a.id for a in albums):
-        raise PhoneReadError('The phone has an ambiguous or different album spelling; review before import.')
-    if albums and albums[0].compilations != bool(compilation and compilation[0] == '1'):
-        raise PhoneReadError('The phone album has a different compilation setting; review before import.')
+    albums = sorted((a.name != source.album or a.artist_name != group_artist, a.id) for a in inventory.albums
+                    if a.id and a.compilations == compilations and source.album.strip()
+                    and same_group(a.name, source.album) and same_group(a.artist_name, group_artist))
     if albums:
-        album = albums[0].id & (2**64 - 1)
+        album = albums[0][1] & (2**64 - 1)
     else:
         album = fresh_id(occupied)
     if len({track, album, artist}) != 3:

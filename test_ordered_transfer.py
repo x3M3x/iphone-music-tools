@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from music_importer import ImportErrorSafe, Song
 from ordered_transfer import RunLock, run
+from automatic_playlists import place_by_date
 
 
 class FakePhone:
@@ -23,6 +24,9 @@ class FakePhone:
 
     async def prepare_song(self, device, song, sha):
         raise AssertionError('per-song preparation is unused in batch mode')
+
+    def has_track(self, track):
+        return track in self.files
 
     async def prepare_batch(self, device, songs_shas):
         self.prepare_calls += 1
@@ -58,8 +62,11 @@ class FakePhone:
                 raise ImportErrorSafe('A previously uploaded song could not be verified on the phone.')
             progress(index,len(entries),song.path.name)
 
-    async def validate_playlist_update(self, device, destination, desired):
+    async def playlist_order(self, device, destination, imported):
         self.calls.append(('check-list', destination))
+        current=list(self.lists.get(destination,[]))
+        dates={'id-old':1,'id-middle':2,'id-new':3,'hand-added':2.5}
+        return current, place_by_date(current,imported,dates)
 
     async def update_playlist(self, device, destination, desired):
         self.calls.append(('update-list', destination, tuple(desired)))
@@ -77,6 +84,14 @@ class FakePhone:
 
 
 class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
+    async def test_song_deleted_on_the_phone_is_sent_again(self):
+        args=(self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop)
+        await run(*args)
+        del self.phone.files['id-old']
+        self.phone.calls.clear()
+        await run(*args)
+        self.assertEqual([c[1] for c in self.phone.calls if c[0]=='upload'],['old'])
+
     async def test_hash_worker_limit_is_configurable_and_order_is_preserved(self):
         import time
         from ordered_transfer import ordered_hashes
@@ -139,15 +154,30 @@ class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(c[0] == 'upload' for c in self.phone.calls), 3)
         self.assertEqual(sum(c[0] == 'update-list' for c in self.phone.calls), 1)
 
-    async def test_uncertain_upload_is_never_retried_automatically(self):
+    async def test_interrupted_upload_that_never_arrived_is_sent_again(self):
         self.phone.fail = True
         with self.assertRaisesRegex(RuntimeError, 'connection lost'):
             await self.execute()
         self.phone.fail = False
-        with self.assertRaisesRegex(ImportErrorSafe, 'uncertain result'):
-            await self.execute()
-        self.assertEqual(sum(c[0] == 'upload' for c in self.phone.calls), 1)
-        self.assertFalse(self.phone.lists)
+        await self.execute()
+        self.assertEqual([c[1] for c in self.phone.calls if c[0] == 'upload'], ['old','old','middle','new'])
+        self.assertEqual(self.phone.lists['Arabic'], ['id-new','id-old'])
+
+    async def test_interrupted_upload_that_did_arrive_is_checked_not_resent(self):
+        async def lost_reply(device, entries, on_asset=None):
+            for entry in entries:
+                await self.phone.upload_song(device, entry['song'], entry['sha'], entry['plan'])
+            raise RuntimeError('connection lost')
+        args = (self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop)
+        with patch.object(self.phone, 'upload_batch', lost_reply):
+            with self.assertRaises(RuntimeError):
+                await run(*args, batch_size=3, verify_known=False)
+        self.phone.calls.clear()
+        await run(*args, batch_size=3, verify_known=False)
+        self.assertEqual([c[0] for c in self.phone.calls], ['validate','verify','verify','verify'])
+        self.phone.calls.clear()
+        await run(*args, batch_size=3, verify_known=False)
+        self.assertEqual([c[0] for c in self.phone.calls], ['validate'])
 
     async def test_invalid_playlist_plan_is_rejected_before_any_upload(self):
         with self.assertRaisesRegex(ImportErrorSafe, 'different existing playlist'):
@@ -166,16 +196,16 @@ class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c for c in self.phone.calls if c[0] == 'upload'], [('upload', 'old')])
         self.assertFalse(self.phone.lists)
 
-    async def test_uncertain_playlist_update_is_never_retried_automatically(self):
+    async def test_interrupted_playlist_update_is_retried_from_the_live_phone(self):
+        working = self.phone.update_playlist
         async def uncertain(device, destination, desired):
-            self.phone.calls.append(('update-list', destination, tuple(desired)))
             raise RuntimeError('lost during playlist update')
         self.phone.update_playlist = uncertain
         with self.assertRaisesRegex(RuntimeError, 'lost during playlist update'):
             await self.execute()
-        with self.assertRaisesRegex(ImportErrorSafe, 'uncertain result'):
-            await self.execute()
-        self.assertEqual(sum(c[0] == 'update-list' for c in self.phone.calls), 1)
+        self.phone.update_playlist = working
+        await self.execute()
+        self.assertEqual(self.phone.lists['Arabic'], ['id-new','id-old'])
 
     async def test_another_import_cannot_use_same_journal(self):
         with RunLock(self.journal):
@@ -206,7 +236,7 @@ class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
                          ['validate','upload','verify','upload','verify','upload','verify'])
         self.assertEqual(self.phone.prepare_calls,1)
 
-    async def test_failed_batch_marks_all_members_pending_and_never_retries(self):
+    async def test_failed_batch_marks_all_members_pending_then_recovers(self):
         self.phone.fail=True
         with self.assertRaisesRegex(RuntimeError,'connection lost'):
             await run(self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop,batch_size=3)
@@ -215,15 +245,19 @@ class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.journal)) as db:
             self.assertEqual(db.execute('SELECT status,COUNT(*) FROM uploads GROUP BY status').fetchall(), [('pending',3)])
         self.phone.fail=False
-        with self.assertRaisesRegex(ImportErrorSafe,'uncertain result'):
-            await run(self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop,batch_size=3)
-        self.assertEqual(sum(c[0]=='upload' for c in self.phone.calls),1)
+        await run(self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop,batch_size=3)
+        self.assertEqual(sum(c[0]=='upload' for c in self.phone.calls),4)
 
-    async def test_unrelated_existing_playlist_song_stops_before_upload(self):
-        self.phone.lists['Arabic']=['unknown']
-        with self.assertRaisesRegex(ImportErrorSafe,'unrelated songs'):
-            await self.execute()
-        self.assertFalse(any(c[0]=='upload' for c in self.phone.calls))
+    async def test_other_playlist_songs_stay_and_imported_ones_go_by_date(self):
+        self.phone.lists['Arabic']=['hand-added']
+        await self.execute()
+        self.assertEqual(self.phone.lists['Arabic'],['id-new','hand-added','id-old'])
+
+    async def test_songs_added_by_hand_at_the_bottom_are_moved_by_date(self):
+        await self.execute()
+        self.phone.lists['Arabic']=['id-old','id-new']
+        await self.execute()
+        self.assertEqual(self.phone.lists['Arabic'],['id-new','id-old'])
 
     async def test_auto_uses_existing_and_creates_missing_after_uploads(self):
         self.phone.lists['Arabic']=[]
@@ -241,17 +275,18 @@ class OrderedTransferTests(unittest.IsolatedAsyncioTestCase):
                       automatic_playlists=[('Arabic',self.songs,None)])
         self.assertFalse(any(c[0]=='upload' for c in self.phone.calls))
 
-    async def test_uncertain_auto_create_is_not_retried(self):
+    async def test_interrupted_playlist_create_is_retried(self):
+        working=self.phone.create_playlist
         async def uncertain(device,destination,name,desired):
-            self.phone.calls.append(('create-list',name,tuple(desired)))
             raise RuntimeError('connection lost during creation')
         self.phone.create_playlist=uncertain
         args=(self.phone,'phone-1',self.songs,[],self.journal,lambda *x:None,self.stop)
         with self.assertRaisesRegex(RuntimeError,'lost during creation'):
             await run(*args,automatic_playlists=[('New',self.songs,None)])
-        with self.assertRaisesRegex(ImportErrorSafe,'uncertain result'):
-            await run(*args,automatic_playlists=[('New',self.songs,None)])
-        self.assertEqual(sum(c[0]=='create-list' for c in self.phone.calls),1)
+        self.phone.create_playlist=working
+        await run(*args,automatic_playlists=[('New',self.songs,None)])
+        self.assertEqual(self.phone.lists['new:New'],['id-new','id-middle','id-old'])
+        self.assertEqual(sum(c[0]=='upload' for c in self.phone.calls),3)
 
     async def test_parallel_local_checks_keep_upload_order_and_stop_safely(self):
         import time

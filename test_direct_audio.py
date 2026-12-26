@@ -47,14 +47,13 @@ class DirectAudioTests(unittest.TestCase):
         self.assertEqual(result.cover, self.cover)
         self.assertEqual(result.cover_checksum, len(self.cover) + 17)
 
-    def test_ambiguous_cover_fails_instead_of_picking_one(self):
+    def test_multiple_covers_use_the_first_one(self):
         path = self.root / 'song.m4a'
         shutil.copyfile(self.fixtures / 'tone-aac.m4a', path)
         mp4 = MP4(path)
-        mp4['covr'] = [MP4Cover(self.cover), MP4Cover(self.cover)]
+        mp4['covr'] = [MP4Cover(self.cover), MP4Cover(self.cover + b'x')]
         mp4.save()
-        with self.assertRaisesRegex(AudioError, 'Multiple embedded covers'):
-            inspect(path)
+        self.assertEqual(inspect(path).cover, self.cover)
 
     def test_png_cover_is_kept_in_file_and_converted_only_for_phone_display(self):
         path = self.root / 'song.m4a'

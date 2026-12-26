@@ -253,6 +253,8 @@ def copy_protected_playlist(original, output, protected):
 
 
 async def rebuild(args):
+    log = getattr(args, 'log', print)
+    stop = getattr(args, 'stop', None)
     output = Path(args.out).resolve()
     original = Path(args.original).resolve()
     if output == original or original in output.parents or output in original.parents:
@@ -261,7 +263,7 @@ async def rebuild(args):
     protected = getattr(args, 'protected_playlist', None)
     protected_count = (0 if not protected or getattr(args, 'no_protected_copy', False) else
                        await asyncio.to_thread(copy_protected_playlist, original, output, protected))
-    print(f'Copied {protected_count} protected playlist files unchanged.', flush=True)
+    log(f'Copied {protected_count} protected playlist files unchanged.')
     lockdown = await create_using_usbmux(serial=args.serial, autopair=False, connection_type='USB')
     if not lockdown.paired:
         await lockdown.close()
@@ -286,19 +288,21 @@ async def rebuild(args):
             ids = list(mapping)
             if args.limit:
                 ids = ids[:args.limit]
-            print(f'Preparing {len(ids)} source tracks with {args.jobs} transfers.', flush=True)
+            log(f'Preparing {len(ids)} source tracks with {args.jobs} transfers.')
             records, failures = {}, []
             gate = asyncio.Semaphore(args.jobs)
             lock = asyncio.Lock()
 
             def progress():
                 if getattr(args, 'progress_json', False):
-                    print('PROGRESS ' + json.dumps({'completed': len(records), 'failed': len(failures),
-                                                  'total': len(ids)}), flush=True)
+                    log('PROGRESS ' + json.dumps({'completed': len(records), 'failed': len(failures),
+                                                  'total': len(ids)}))
             progress()
 
             async def process(tid):
                 async with gate:
+                    if stop is not None and stop.is_set():
+                        return
                     track, meta = library.tracks[tid], metadata[tid]
                     try:
                         with tempfile.TemporaryDirectory(prefix='track-', dir=tmp) as td:
@@ -352,7 +356,7 @@ async def rebuild(args):
                                                 'phone_date_added_2001_seconds': details[tid]['date_added']}
                                 progress()
                                 if len(records) % 100 == 0:
-                                    print(f'Completed {len(records)}/{len(ids)} tracks', flush=True)
+                                    log(f'Completed {len(records)}/{len(ids)} tracks')
                     except Exception as exc:
                         async with lock:
                             failures.append({'id': tid, 'error': f'{type(exc).__name__}: {exc}'})
@@ -375,7 +379,7 @@ async def rebuild(args):
             if report_path.exists():
                 report_path = output / f'_rebuild_report_{uuid.uuid4().hex}.json'
             report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
-            print(f"Finished: {len(records)} tracks; {report['artwork_originals']} phone-original covers; {len(failures)} failures.", flush=True)
+            log(f"Finished: {len(records)} tracks; {report['artwork_originals']} phone-original covers; {len(failures)} failures.")
             return 1 if failures else 0
     finally:
         await afc.close()

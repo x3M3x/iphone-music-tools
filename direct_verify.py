@@ -11,6 +11,7 @@ from collections import Counter
 
 from direct_phone import PhoneReadError, stable_capture
 from direct_audio import phone_cover
+from direct_inventory import group_key
 from music_importer import file_date_ns
 from pymobiledevice3.exceptions import ConnectionTerminatedError
 
@@ -215,12 +216,14 @@ def _check_metadata(track, source, expected_path):
         raise PhoneReadError('The uploaded song date does not match the original file date.')
     for label in ('title', 'artist', 'album'):
         expected = getattr(source, label)
-        if expected and getattr(track, label) != expected:
+        actual = getattr(track, label)
+        same = actual == expected if label == 'title' else group_key(actual) == group_key(expected)
+        if expected and not same:
             raise PhoneReadError('The uploaded ' + label + ' does not match the source.')
     tags=dict(source.tags)
     for field in ('genre','albumartist','composer','copyright','comment'):
         values=tags.get(field,())
-        if len(values)==1 and values[0] and track.metadata[field] != values[0]:
+        if len(values)==1 and values[0] and group_key(track.metadata[field]) != group_key(values[0]):
             raise PhoneReadError('The uploaded '+field+' does not match the source.')
     for source_field,target,total_field in (('tracknumber','track_number','track_count'),('discnumber','disc_number','disc_count')):
         values=tags.get(source_field,())

@@ -13,7 +13,7 @@ from atc_send_batch import send_batch
 from atc_staging import check_audio_paths, StagingError
 from direct_audio import inspect
 from direct_inventory import AllocationState, parse_inventory, apply_spelling, fresh_id
-from automatic_playlists import match_playlist, check_folder_names
+from automatic_playlists import match_playlist, check_folder_names, place_by_date
 from atc_create_test_playlist import create as create_playlist
 from direct_phone import (PhoneReadError, _stat_optional, identity_from_afc,
                           parse_catalog, stable_capture)
@@ -108,14 +108,15 @@ class DirectAdapter:
         self._device(serial)
         self.expected_identity = await identity_from_afc(await self.work_afc())
         catalog, _ = await self._snapshot()
-        existing = [str(track_id) for track_id, _ in catalog.song_dates]
-        if sorted(existing) != sorted(verified_tracks):
-            raise PhoneReadError('The phone contains music not verified by this importer; review it before importing.')
-        self.verified_ids = set(verified_tracks)
+        # Everything on the phone now is the baseline; preserved_rows protects it.
+        self.verified_ids = {str(track_id) for track_id, _ in catalog.song_dates}
         available = {str(p.id) for p in catalog.playlists}
         if not set(destinations).issubset(available):
             raise PhoneReadError('A selected playlist changed or is not available.')
         return {str(p.id):tuple(map(str,p.members)) for p in catalog.playlists if str(p.id) in destinations}
+
+    def has_track(self, track_id):
+        return str(track_id) in self.verified_ids
 
     async def prepare_batch(self, serial, songs_with_shas):
         """Plan a whole batch against one snapshot; plans share one anchor."""
@@ -128,7 +129,7 @@ class DirectAdapter:
             raise PhoneReadError('The phone music library identity changed.')
         data,wal=await stable_capture(await self.work_afc())
         catalog,inventory=parse_catalog(data,wal),parse_inventory(data,wal)
-        if sorted(str(track_id) for track_id,_ in catalog.song_dates) != sorted(self.verified_ids):
+        if {str(track_id) for track_id,_ in catalog.song_dates} != self.verified_ids:
             raise PhoneReadError('The phone music library changed before preparing a batch.')
         self.before_batch_rows=preserved_rows(data,wal,self.verified_ids)
         state = AllocationState(inventory)
@@ -225,7 +226,7 @@ class DirectAdapter:
         parse_inventory(after_data,after_wal)  # catches duplicate IDs before the next batch
         expected=set(self.verified_ids) | set(track_ids)
         if (after_catalog.anchor != anchor+1 or
-                sorted(str(pid) for pid,_ in after_catalog.song_dates) != sorted(expected)):
+                {str(pid) for pid,_ in after_catalog.song_dates} != expected):
             raise PhoneReadError('The phone library differs from the planned batch; inspect before continuing.')
         verify_preserved(self.before_batch_rows,preserved_rows(after_data,after_wal,self.verified_ids))
         items = []
@@ -280,12 +281,15 @@ class DirectAdapter:
         finally:
             await asyncio.to_thread(pool.shutdown,wait=True,cancel_futures=True)
 
-    async def validate_playlist_update(self, serial, destination, desired):
+    async def playlist_order(self, serial, destination, imported):
+        """Return the playlist's current members and the order after adding imported songs."""
         self._device(serial)
         catalog, _ = await self._snapshot()
         matches = [p for p in catalog.playlists if str(p.id) == str(destination)]
-        if len(matches) != 1 or not set(map(str, matches[0].members)).issubset(set(desired)):
-            raise PhoneReadError('The selected playlist changed or contains unrelated songs.')
+        if len(matches) != 1:
+            raise PhoneReadError('The selected playlist changed or is not available.')
+        current = list(map(str, matches[0].members))
+        return current, place_by_date(current, imported, {str(i): added for i, added in catalog.song_dates})
 
     async def resolve_playlist_targets(self, serial, names):
         """Resolve all folder names against one fresh snapshot before upload."""

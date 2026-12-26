@@ -26,3 +26,13 @@ def check_folder_names(names):
         if not key or key in seen:
             raise PhoneReadError('Playlist folder names are empty or ambiguous; rename them first.')
         seen.add(key)
+
+
+def place_by_date(current, imported, dates):
+    """Slot imported songs above the first older song; other members keep their order."""
+    imported=list(dict.fromkeys(imported))
+    result=[member for member in current if member not in set(imported)]
+    for track in imported:
+        position=next((i for i,member in enumerate(result) if dates.get(member,0)<dates.get(track,0)),len(result))
+        result.insert(position,track)
+    return result

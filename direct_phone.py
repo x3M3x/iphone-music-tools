@@ -55,15 +55,18 @@ async def devices():
     for entry in await list_devices():
         if not entry.is_usb:
             continue
-        client = await create_using_usbmux(serial=entry.serial, autopair=False, connection_type='USB')
         try:
-            if not client.paired:
-                continue
-            result.append(Device(entry.serial, str(await client.get_value(key='DeviceName')),
-                                 str(await client.get_value(key='ProductType')),
-                                 str(await client.get_value(key='ProductVersion'))))
-        finally:
-            await client.close()
+            client = await create_using_usbmux(serial=entry.serial, autopair=False, connection_type='USB')
+            try:
+                if not client.paired:
+                    continue
+                result.append(Device(entry.serial, str(await client.get_value(key='DeviceName')),
+                                     str(await client.get_value(key='ProductType')),
+                                     str(await client.get_value(key='ProductVersion'))))
+            finally:
+                await client.close()
+        except Exception as exc:  # a locked or restoring device must not hide the others
+            print(f'Skipped a device: {exc}')
     return result
 
 

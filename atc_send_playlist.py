@@ -30,8 +30,6 @@ async def update_playlist(service, afc, *, identity, catalog, playlist_id,
         unsigned(item)
     if len(set(desired)) != len(desired) or not set(target.members).issubset(desired):
         raise ProtocolError('The playlist update would remove or duplicate existing songs.')
-    if [item for item in desired if item in set(target.members)] != list(target.members):
-        raise ProtocolError('The update would reorder existing playlist members.')
     known = [wire_id for wire_id, _ in catalog.song_dates]
     if any(item not in known for item in desired):
         raise ProtocolError('A requested playlist song is missing from the phone catalog.')
